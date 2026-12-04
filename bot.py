@@ -4,7 +4,9 @@ import re
 import time
 import sqlite3
 import logging
+import threading
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
@@ -18,7 +20,7 @@ from telegram.ext import (
     ContextTypes,
 )
 
-TOKEN = os.getenv("BOT_TOKEN", "Bot Token").strip()
+TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DB_PATH = os.getenv("DB_PATH", "moderation.db")
 
 ABUSIVE_WORDS = [
@@ -53,6 +55,29 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"Telegram Bot is running")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        pass
+
+
+def start_health_server():
+    port = int(os.environ.get("PORT", "8080"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    logger.info("Health check server running on port %s", port)
+    server.serve_forever()
 
 
 def get_db_connection():
@@ -719,12 +744,19 @@ async def cmd_help(update, context):
 
 
 def main():
-    if not TOKEN:
+    if not TOKEN or TOKEN == "Bot Token":
         raise RuntimeError(
-            "BOT_TOKEN is missing. Set it in your environment variables."
+            "BOT_TOKEN is missing. Set your actual Telegram bot token "
+            "in the deployment environment variables."
         )
 
     init_database()
+
+    health_thread = threading.Thread(
+        target=start_health_server,
+        daemon=True,
+    )
+    health_thread.start()
 
     app = Application.builder().token(TOKEN).build()
 
