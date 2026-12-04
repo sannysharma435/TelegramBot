@@ -4,9 +4,7 @@ import re
 import time
 import sqlite3
 import logging
-import threading
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
@@ -55,29 +53,6 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
-
-
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.end_headers()
-        self.wfile.write(b"Telegram Bot is running")
-
-    def do_HEAD(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.end_headers()
-
-    def log_message(self, format, *args):
-        pass
-
-
-def start_health_server():
-    port = int(os.environ.get("PORT", "8080"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
-    logger.info("Health check server running on port %s", port)
-    server.serve_forever()
 
 
 def get_db_connection():
@@ -227,10 +202,11 @@ async def welcome_new_member(
         await context.bot.send_message(
             chat_id=update.effective_chat.id,
             text=(
-                f"👋 Welcome {user.mention_html()} to "
-                f"<b>{chat_title}</b>!\n"
-                "Please follow group rules: No links/spam, "
-                "no abusive language, and no flooding."
+                f"👋 Hey {user.mention_html()}, welcome to "
+                f"<b>{chat_title}</b>!\n\n"
+                "Glad to have you here. 😊\n"
+                "Please follow the group rules and keep things friendly. "
+                "No spam, unauthorized links or abusive language."
             ),
             parse_mode="HTML",
         )
@@ -277,10 +253,11 @@ async def auto_moderate(
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=(
-                    f"🔇 {user.first_name}, your messaging access "
-                    "has been restricted for 15 minutes due to "
-                    "message flooding.\n"
-                    "Repeating spam may result in a permanent ban."
+                    f"Hey {user.first_name}, slow down a bit! 😅\n\n"
+                    "You're sending too many messages at once. "
+                    "I've muted you for 15 minutes to keep the chat "
+                    "comfortable for everyone.\n\n"
+                    "Please avoid flooding the group. Thanks!"
                 ),
             )
         except Exception as error:
@@ -312,9 +289,8 @@ async def auto_moderate(
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=(
-                    f"🚫 {user.first_name} has been permanently "
-                    "banned due to a major rule violation "
-                    "(extreme abuse/scam content)."
+                    f"{user.first_name} has been removed from the group "
+                    "because of a serious rule violation. 🚫"
                 ),
             )
         except Exception as error:
@@ -339,11 +315,11 @@ async def auto_moderate(
                 await context.bot.send_message(
                     chat_id=chat_id,
                     text=(
-                        f"🔇 {user.first_name}, abusive language "
-                        "is not allowed! Your messaging access "
-                        "has been blocked for 15 minutes.\n"
-                        "⚠️ Final Warning: Repeating this "
-                        "will result in a permanent ban."
+                        f"Hey {user.first_name}, please watch your language.\n\n"
+                        "Let's keep the group respectful and friendly "
+                        "for everyone. I've removed your message and "
+                        "muted you for 15 minutes.\n\n"
+                        "Please don't let this happen again."
                     ),
                 )
             else:
@@ -354,8 +330,10 @@ async def auto_moderate(
                 await context.bot.send_message(
                     chat_id=chat_id,
                     text=(
-                        f"🚫 {user.first_name} has been permanently "
-                        "banned for repeating abusive language."
+                        f"{user.first_name}, I've already given you a chance, "
+                        "but the abusive language continued.\n\n"
+                        "I'm sorry, but I have to remove you from the group. "
+                        "Please respect the group rules. 🚫"
                     ),
                 )
 
@@ -376,9 +354,12 @@ async def auto_moderate(
                 await context.bot.send_message(
                     chat_id=chat_id,
                     text=(
-                        f"⚠️ Warning (1/3) for {user.first_name}: "
-                        "Posting unauthorized links is not allowed.\n"
-                        "Next violation will result in a 15-minute mute."
+                        f"Hey {user.first_name}, please don't share links "
+                        "in the group.\n\n"
+                        "We don't allow promotional links or spam here. "
+                        "I've removed your message. Please keep this in "
+                        "mind next time. 🙂\n\n"
+                        "This is your first warning (1/3)."
                     ),
                 )
 
@@ -388,10 +369,13 @@ async def auto_moderate(
                 await context.bot.send_message(
                     chat_id=chat_id,
                     text=(
-                        f"🔇 Limitation Applied (2/3) for "
-                        f"{user.first_name}: Your messaging access "
-                        "is blocked for 15 minutes.\n"
-                        "Next violation will result in a permanent ban."
+                        f"{user.first_name}, I already asked you not to "
+                        "post links here.\n\n"
+                        "Please follow the group rules. I've muted you "
+                        "for 15 minutes.\n\n"
+                        "This is your second warning (2/3). "
+                        "If it happens again, you'll be removed from "
+                        "the group."
                     ),
                 )
 
@@ -403,8 +387,10 @@ async def auto_moderate(
                 await context.bot.send_message(
                     chat_id=chat_id,
                     text=(
-                        f"🚫 {user.first_name} has been permanently "
-                        "banned for repeatedly posting unauthorized links."
+                        f"{user.first_name}, you've been warned twice, "
+                        "but you're still posting unauthorized links.\n\n"
+                        "I'm sorry, but I have to remove you from "
+                        "the group. Please respect the group rules. 🚫"
                     ),
                 )
 
@@ -722,13 +708,17 @@ async def cmd_settitle(update, context):
 
 async def cmd_help(update, context):
     help_text = (
-        "🤖 <b>Group Moderation Rules & Commands</b>\n\n"
-        "<b>Automatic Enforcement:</b>\n"
-        "• Links: Warning → 15-min Mute → Permanent Ban\n"
-        "• Abusive Words: 15-min Mute → Permanent Ban\n"
-        "• Severe Abuse/Scam: Instant Permanent Ban\n"
-        "• Flooding (&gt;5 messages in 5 seconds): 15-min Mute\n\n"
-        "<b>Admin Commands (Reply to message):</b>\n"
+        "🤖 <b>Group Help & Commands</b>\n\n"
+        "<b>Group Rules:</b>\n"
+        "• Please avoid unauthorized links and spam.\n"
+        "• Keep your language respectful.\n"
+        "• Don't flood the group with messages.\n\n"
+        "<b>Moderation:</b>\n"
+        "• Links: Warning → 15-min Mute → Ban\n"
+        "• Abusive Language: 15-min Mute → Ban\n"
+        "• Serious violations: Immediate Ban\n"
+        "• Flooding: 15-min Mute\n\n"
+        "<b>Admin Commands (Reply to a message):</b>\n"
         "• /kick, /ban, /unban\n"
         "• /mute [mins], /unmute\n"
         "• /resetwarns\n"
@@ -744,19 +734,12 @@ async def cmd_help(update, context):
 
 
 def main():
-    if not TOKEN or TOKEN == "Bot Token":
+    if not TOKEN:
         raise RuntimeError(
-            "BOT_TOKEN is missing. Set your actual Telegram bot token "
-            "in the deployment environment variables."
+            "BOT_TOKEN is missing. Set it in your environment variables."
         )
 
     init_database()
-
-    health_thread = threading.Thread(
-        target=start_health_server,
-        daemon=True,
-    )
-    health_thread.start()
 
     app = Application.builder().token(TOKEN).build()
 
