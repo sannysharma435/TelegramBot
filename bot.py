@@ -18,7 +18,7 @@ from telegram.ext import (
     ContextTypes,
 )
 
-TOKEN = os.getenv("BOT_TOKEN", "9050392102:AAFg4yPLZgqgMMolvDKbf4z8UerK1fvS_NQ").strip()
+TOKEN = os.getenv("BOT_TOKEN", "Bot Token").strip()
 DB_PATH = os.getenv("DB_PATH", "moderation.db")
 
 ABUSIVE_WORDS = [
