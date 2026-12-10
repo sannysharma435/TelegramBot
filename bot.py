@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 
 import httpx
+from PIL import Image
 from pypdf import PdfReader
 from telegram import Update, ChatPermissions
 from telegram.ext import (
@@ -72,6 +73,19 @@ MAX_PDF_PAGES = 20
 
 # Image/video check tabhi chalega jab ye key set ho
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+
+# Kam number = zyada sakht (0 se 1 ke beech)
+SEXUAL_THRESHOLD = 0.35
+
+# Poori photo ka score isse upar ho to seedha ban
+BAN_SCORE = 0.85
+
+# Photo ke andar ka text padhne ke liye (ocr.space)
+OCR_API_KEY = os.getenv("OCR_API_KEY", "").strip()
+
+BAD_EMOJIS = ["🖕"]
+
+BAN = "ban"
 
 seen_albums = deque(maxlen=200)
 
@@ -321,17 +335,67 @@ async def check_document(message):
         return None
 
 
+def image_parts(data):
+    # Poori photo, phir upar, neeche aur beech ka hissa
+    image = Image.open(io.BytesIO(data)).convert("RGB")
+    w, h = image.size
+    boxes = [
+        (0, 0, w, h),
+        (0, 0, w, int(h * 0.55)),
+        (0, int(h * 0.45), w, h),
+        (int(w * 0.15), int(h * 0.25), int(w * 0.85), int(h * 0.75)),
+    ]
+
+    for box in boxes:
+        buffer = io.BytesIO()
+        image.crop(box).save(buffer, "JPEG", quality=90)
+        yield base64.b64encode(buffer.getvalue()).decode()
+
+
+async def check_image_text(client, image_base64):
+    try:
+        response = await client.post(
+            "https://api.ocr.space/parse/image",
+            headers={"apikey": OCR_API_KEY},
+            data={
+                "base64Image": "data:image/jpeg;base64," + image_base64,
+                "language": "eng",
+                "OCREngine": "2",
+            },
+        )
+        response.raise_for_status()
+        results = response.json().get("ParsedResults") or []
+        text = " ".join(r.get("ParsedText", "") for r in results).lower()
+
+        if contains_word(text, ABUSIVE_WORDS + SEVERE_WORDS):
+            return "an image with abusive words"
+        if any(is_bad_link(u) for u in URL_PATTERN.findall(text)):
+            return "an image with an unauthorized link"
+    except Exception as error:
+        logger.warning("OCR check failed: %s", error)
+
+    return None
+
+
 async def check_media(message):
-    if not OPENAI_API_KEY:
+    if not OPENAI_API_KEY and not OCR_API_KEY:
         return None
 
     # Video, GIF aur sticker ka sirf thumbnail check hota hai
+    document = message.document
     if message.photo:
         media = message.photo[-1]
+    elif (
+        document
+        and (document.mime_type or "") in ("image/jpeg", "image/png", "image/webp")
+        and (document.file_size or 0) <= MAX_PDF_BYTES
+    ):
+        # File ki tarah bheji gayi photo poori check hogi
+        media = document
     else:
         item = (
             message.video or message.animation or message.video_note
-            or message.sticker or message.document
+            or message.sticker or document
         )
         media = item.thumbnail if item else None
 
@@ -341,25 +405,42 @@ async def check_media(message):
     try:
         file = await media.get_file()
         data = bytes(await file.download_as_bytearray())
-        mime = "image/webp" if data[8:12] == b"WEBP" else "image/jpeg"
-        image = f"data:{mime};base64,{base64.b64encode(data).decode()}"
+
+        parts = list(image_parts(data))
+        # Sticker aur GIF par seedha ban nahi, sirf strike
+        can_ban = not (message.sticker or message.animation)
 
         async with httpx.AsyncClient(timeout=20) as client:
-            response = await client.post(
-                "https://api.openai.com/v1/moderations",
-                headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
-                json={
-                    "model": "omni-moderation-latest",
-                    "input": [
-                        {"type": "image_url", "image_url": {"url": image}}
-                    ],
-                },
-            )
-        response.raise_for_status()
-        categories = response.json()["results"][0]["categories"]
+            for index, part in enumerate(parts if OPENAI_API_KEY else []):
+                response = await client.post(
+                    "https://api.openai.com/v1/moderations",
+                    headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+                    json={
+                        "model": "omni-moderation-latest",
+                        "input": [{
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:image/jpeg;base64,{part}"
+                            },
+                        }],
+                    },
+                )
+                response.raise_for_status()
+                result = response.json()["results"][0]
+                sexual = result["category_scores"].get("sexual", 0)
+                logger.info("Image check: sexual score %.2f", sexual)
 
-        if categories.get("sexual") or categories.get("violence/graphic"):
-            return "inappropriate media"
+                # index 0 = poori photo; baaki hisse (screenshot)
+                if index == 0 and can_ban and sexual >= BAN_SCORE:
+                    return BAN
+                if (
+                    sexual >= SEXUAL_THRESHOLD
+                    or result["categories"].get("violence/graphic")
+                ):
+                    return "inappropriate media"
+
+            if OCR_API_KEY:
+                return await check_image_text(client, parts[0])
     except Exception as error:
         logger.warning("Media check failed: %s", error)
 
@@ -442,7 +523,10 @@ async def auto_moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (message.text or message.caption or "").lower()
 
     try:
-        if contains_word(text, SEVERE_WORDS):
+        # Media pehle check hota hai, taaki caption se ban na bache
+        media_reason = await check_media(message)
+
+        if media_reason == BAN or contains_word(text, SEVERE_WORDS):
             await message.delete()
             await context.bot.ban_chat_member(chat_id, user.id)
             await context.bot.send_message(
@@ -453,14 +537,17 @@ async def auto_moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+        emoji = message.sticker.emoji if message.sticker else ""
+        typed = text + (emoji or "")
+
         if contains_word(text, ABUSIVE_WORDS):
             reason = "abusive language"
+        elif any(e in typed for e in BAD_EMOJIS):
+            reason = "an offensive emoji"
         elif contains_bad_link(message, text):
             reason = "an unauthorized link"
         else:
-            reason = (
-                await check_document(message) or await check_media(message)
-            )
+            reason = await check_document(message) or media_reason
             if not reason:
                 return
 
