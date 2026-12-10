@@ -1,5 +1,8 @@
+import io
 import os
 import re
+import base64
+import asyncio
 import time
 import html
 import sqlite3
@@ -7,15 +10,17 @@ import logging
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from collections import defaultdict
+from collections import defaultdict, deque
+from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 
+import httpx
+from pypdf import PdfReader
 from telegram import Update, ChatPermissions
 from telegram.ext import (
     Application,
     CommandHandler,
     MessageHandler,
-    ChatMemberHandler,
     filters,
     ContextTypes,
 )
@@ -24,13 +29,16 @@ TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DB_PATH = os.getenv("DB_PATH", "moderation.db")
 
 ABUSIVE_WORDS = [
-    "gali1",
-    "gali2",
-    "abuse1",
-    "mc",
-    "bc",
-    "idiot",
-    "stupid",
+    "mc", "bc", "bkl", "bsdk", "mkc", "tmkc",
+    "behenchod", "behnchod", "bhenchod", "bahanchod", "benchod",
+    "madarchod", "maderchod", "madarchot",
+    "bhosdike", "bhosdi", "bhosadike", "bhosda",
+    "chutiya", "chutiye", "chutia",
+    "gandu", "gaandu", "lodu", "lawde", "lavde", "laude",
+    "randi", "harami", "haramkhor",
+    "fuck", "fucker", "fucking", "motherfucker", "bitch", "asshole",
+    "idiot", "stupid",
+    "बहनचोद", "भेनचोद", "मादरचोद", "भोसडीके", "चूतिया", "गांडू",
 ]
 
 SEVERE_WORDS = [
@@ -43,6 +51,29 @@ SEVERE_WORDS = [
 URL_PATTERN = re.compile(
     r"(?i)(?:https?://\S+|www\.\S+|(?:t\.me|telegram\.me)/\S+)"
 )
+
+# In websites (aur inke subdomains) ke link allowed hain
+ALLOWED_DOMAINS = [
+    "youtube.com",
+    "youtu.be",
+    "github.com",
+    "wikipedia.org",
+    "stackoverflow.com",
+    "geeksforgeeks.org",
+]
+
+BLOCKED_EXTENSIONS = (
+    ".apk", ".xapk", ".exe", ".msi", ".bat", ".cmd", ".scr",
+    ".vbs", ".js", ".jar", ".ps1",
+)
+
+MAX_PDF_BYTES = 5 * 1024 * 1024
+MAX_PDF_PAGES = 20
+
+# Image/video check tabhi chalega jab ye key set ho
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+
+seen_albums = deque(maxlen=200)
 
 FLOOD_LIMIT = 5
 FLOOD_WINDOW = 5
@@ -201,14 +232,138 @@ async def mute_user_temp(
 
 
 def contains_word(text, words):
-    return any(re.search(rf"\b{re.escape(w)}\b", text) for w in words)
+    # Letters dohrane par bhi pakdega, jaise "bsdkkk"
+    for word in words:
+        pattern = "".join(re.escape(c) + "+" for c in word)
+        if re.search(
+            rf"(?<![\w\u0900-\u097F]){pattern}(?![\w\u0900-\u097F])", text
+        ):
+            return True
+    return False
 
 
-def contains_link(message, text):
-    entities = [*message.entities, *message.caption_entities]
-    return bool(URL_PATTERN.search(text)) or any(
-        e.type in ("url", "text_link") for e in entities
+def is_bad_link(url):
+    url = url.strip()
+    if "\\" in url:
+        return True
+    try:
+        parsed = urlparse(url if "://" in url else "http://" + url)
+        host = (parsed.hostname or "").rstrip(".")
+    except ValueError:
+        return True
+    if "@" in parsed.netloc:
+        return True
+    return not any(
+        host == d or host.endswith("." + d) for d in ALLOWED_DOMAINS
     )
+
+
+def contains_bad_link(message, text):
+    urls = URL_PATTERN.findall(text)
+    entities = {**message.parse_entities(), **message.parse_caption_entities()}
+    for entity, value in entities.items():
+        if entity.type == "url":
+            urls.append(value)
+        elif entity.type == "text_link":
+            urls.append(entity.url)
+    return any(is_bad_link(u) for u in urls)
+
+
+def scan_pdf(data):
+    reader = PdfReader(io.BytesIO(data))
+    # Chhote words (mc, bc) PDF mein galat pakad karte hain
+    words = [w for w in ABUSIVE_WORDS + SEVERE_WORDS if len(w) > 3]
+
+    for page in reader.pages[:MAX_PDF_PAGES]:
+        text = page.extract_text() or ""
+        if contains_word(text.lower(), words):
+            return "a PDF with abusive content"
+
+        urls = URL_PATTERN.findall(text)
+        for ref in page.get("/Annots") or []:
+            action = ref.get_object().get("/A")
+            if not action:
+                continue
+            action = action.get_object()
+            if action.get("/S") in ("/Launch", "/JavaScript"):
+                return "an unsafe PDF"
+            if action.get("/URI"):
+                urls.append(str(action["/URI"]))
+
+        if any(
+            u.lower().startswith(("http", "www.", "t.me")) and is_bad_link(u)
+            for u in urls
+        ):
+            return "a PDF with an unauthorized link"
+
+    return None
+
+
+async def check_document(message):
+    document = message.document
+    if not document:
+        return None
+
+    filename = (document.file_name or "").lower().rstrip(" .")
+    if filename.endswith(BLOCKED_EXTENSIONS):
+        return "a dangerous file"
+
+    is_pdf = filename.endswith(".pdf") or document.mime_type == "application/pdf"
+    if not is_pdf or (document.file_size or 0) > MAX_PDF_BYTES:
+        return None
+
+    try:
+        file = await document.get_file()
+        data = bytes(await file.download_as_bytearray())
+        return await asyncio.to_thread(scan_pdf, data)
+    except Exception as error:
+        logger.warning("PDF check failed: %s", error)
+        return None
+
+
+async def check_media(message):
+    if not OPENAI_API_KEY:
+        return None
+
+    # Video, GIF aur sticker ka sirf thumbnail check hota hai
+    if message.photo:
+        media = message.photo[-1]
+    else:
+        item = (
+            message.video or message.animation or message.video_note
+            or message.sticker or message.document
+        )
+        media = item.thumbnail if item else None
+
+    if not media:
+        return None
+
+    try:
+        file = await media.get_file()
+        data = bytes(await file.download_as_bytearray())
+        mime = "image/webp" if data[8:12] == b"WEBP" else "image/jpeg"
+        image = f"data:{mime};base64,{base64.b64encode(data).decode()}"
+
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.post(
+                "https://api.openai.com/v1/moderations",
+                headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+                json={
+                    "model": "omni-moderation-latest",
+                    "input": [
+                        {"type": "image_url", "image_url": {"url": image}}
+                    ],
+                },
+            )
+        response.raise_for_status()
+        categories = response.json()["results"][0]["categories"]
+
+        if categories.get("sexual") or categories.get("violence/graphic"):
+            return "inappropriate media"
+    except Exception as error:
+        logger.warning("Media check failed: %s", error)
+
+    return None
 
 
 # ---------------- Welcome ----------------
@@ -217,24 +372,11 @@ async def welcome_new_member(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
-    if not is_group_chat(update):
-        return
+    chat_title = html.escape(update.effective_chat.title or "the group")
 
-    result = update.chat_member
-
-    if not result:
-        return
-
-    old_status = result.old_chat_member.status
-    new_status = result.new_chat_member.status
-    user = result.new_chat_member.user
-
-    if (
-        old_status in ("left", "kicked")
-        and new_status == "member"
-        and not user.is_bot
-    ):
-        chat_title = html.escape(update.effective_chat.title or "the group")
+    for user in update.effective_message.new_chat_members:
+        if user.is_bot:
+            continue
 
         await context.bot.send_message(
             chat_id=update.effective_chat.id,
@@ -243,7 +385,7 @@ async def welcome_new_member(
                 f"<b>{chat_title}</b>!\n\n"
                 "We're glad to have you here.\n"
                 "Please follow the group rules: no spam, unauthorized "
-                "links or abusive language."
+                "links or abusive content."
             ),
             parse_mode="HTML",
         )
@@ -269,7 +411,11 @@ async def auto_moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     name = user.mention_html()
 
     # Flood check (edited messages count nahi honge)
-    if not update.edited_message:
+    # Ek album ko ek hi message gino
+    album = message.media_group_id
+    if not update.edited_message and album not in seen_albums:
+        if album:
+            seen_albums.append(album)
         now = time.time()
         recent = [
             t for t in user_message_times[chat_id][user.id]
@@ -309,10 +455,14 @@ async def auto_moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if contains_word(text, ABUSIVE_WORDS):
             reason = "abusive language"
-        elif contains_link(message, text):
+        elif contains_bad_link(message, text):
             reason = "an unauthorized link"
         else:
-            return
+            reason = (
+                await check_document(message) or await check_media(message)
+            )
+            if not reason:
+                return
 
         await message.delete()
         count = min(increment_strike(chat_id, user.id, "violation"), 3)
@@ -717,9 +867,9 @@ def main():
         )
 
     app.add_handler(
-        ChatMemberHandler(
+        MessageHandler(
+            filters.StatusUpdate.NEW_CHAT_MEMBERS,
             welcome_new_member,
-            ChatMemberHandler.CHAT_MEMBER,
         )
     )
 
