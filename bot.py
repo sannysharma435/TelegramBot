@@ -1,7 +1,7 @@
-
 import os
 import re
 import time
+import html
 import sqlite3
 import logging
 from pathlib import Path
@@ -45,15 +45,38 @@ URL_PATTERN = re.compile(
 FLOOD_LIMIT = 5
 FLOOD_WINDOW = 5
 
+WARNING_MESSAGES = {
+    1: (
+        "⚠️ <b>Warning (1/3)</b>\n"
+        "{name}, your message was removed because it contained {reason}. "
+        "Please follow the group rules. A second violation will result "
+        "in a 15-minute mute."
+    ),
+    2: (
+        "🔇 <b>Temporary Mute (2/3)</b>\n"
+        "{name}, your message contained {reason}. You have been muted "
+        "for 15 minutes. A further violation will result in a ban."
+    ),
+    3: (
+        "🚫 <b>Member Banned (3/3)</b>\n"
+        "{name} has been removed from the group after repeated "
+        "violations of the group rules."
+    ),
+}
+
 user_message_times = defaultdict(lambda: defaultdict(list))
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+# httpx ke logs mein bot token dikh sakta hai, isliye band
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 
+
+# ---------------- Database ----------------
 
 def get_db_connection():
     connection = sqlite3.connect(DB_PATH, timeout=15)
@@ -66,7 +89,6 @@ def init_database():
 
     with get_db_connection() as connection:
         connection.execute("PRAGMA journal_mode=WAL")
-
         connection.execute("""
             CREATE TABLE IF NOT EXISTS user_strikes (
                 chat_id INTEGER NOT NULL,
@@ -77,8 +99,6 @@ def init_database():
                 PRIMARY KEY (chat_id, user_id, offense_type)
             )
         """)
-
-        connection.commit()
 
     logger.info("SQLite database initialized successfully")
 
@@ -134,6 +154,8 @@ def reset_all_strikes(chat_id, user_id):
         ))
 
 
+# ---------------- Helpers ----------------
+
 def is_group_chat(update):
     chat = update.effective_chat
     return chat is not None and chat.type in ("group", "supergroup")
@@ -176,6 +198,19 @@ async def mute_user_temp(
     )
 
 
+def contains_word(text, words):
+    return any(re.search(rf"\b{re.escape(w)}\b", text) for w in words)
+
+
+def contains_link(message, text):
+    entities = [*message.entities, *message.caption_entities]
+    return bool(URL_PATTERN.search(text)) or any(
+        e.type in ("url", "text_link") for e in entities
+    )
+
+
+# ---------------- Welcome ----------------
+
 async def welcome_new_member(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -197,206 +232,106 @@ async def welcome_new_member(
         and new_status == "member"
         and not user.is_bot
     ):
-        chat_title = update.effective_chat.title or "the group"
+        chat_title = html.escape(update.effective_chat.title or "the group")
 
         await context.bot.send_message(
             chat_id=update.effective_chat.id,
             text=(
-                f"👋 Hey {user.mention_html()}, welcome to "
+                f"👋 Hello {user.mention_html()}, welcome to "
                 f"<b>{chat_title}</b>!\n\n"
-                "Glad to have you here. 😊\n"
-                "Please follow the group rules and keep things friendly. "
-                "No spam, unauthorized links or abusive language."
+                "We're glad to have you here.\n"
+                "Please follow the group rules: no spam, unauthorized "
+                "links or abusive language."
             ),
             parse_mode="HTML",
         )
 
 
-async def auto_moderate(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
-    if (
-        not update.message
-        or not update.effective_user
-        or not is_group_chat(update)
-    ):
+# ---------------- Auto moderation ----------------
+
+async def auto_moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    user = update.effective_user
+
+    if not message or not user or not is_group_chat(update):
         return
 
-    user = update.effective_user
-    chat_id = update.effective_chat.id
-
-    if user.is_bot:
+    # Linked channel ki posts ko chhod do
+    if user.is_bot or message.is_automatic_forward:
         return
 
     if await is_admin(update, context, user.id):
         return
 
-    now = time.time()
-    timestamps = user_message_times[chat_id][user.id]
+    chat_id = update.effective_chat.id
+    name = user.mention_html()
 
-    timestamps.append(now)
+    # Flood check (edited messages count nahi honge)
+    if not update.edited_message:
+        now = time.time()
+        recent = [
+            t for t in user_message_times[chat_id][user.id]
+            if now - t <= FLOOD_WINDOW
+        ]
+        recent.append(now)
+        user_message_times[chat_id][user.id] = recent
 
-    user_message_times[chat_id][user.id] = [
-        timestamp
-        for timestamp in timestamps
-        if now - timestamp <= FLOOD_WINDOW
-    ]
+        if len(recent) > FLOOD_LIMIT:
+            recent.clear()
+            try:
+                await message.delete()
+                await mute_user_temp(context, chat_id, user.id, 15)
+                await context.bot.send_message(
+                    chat_id,
+                    f"🔇 {name}, you have been muted for 15 minutes for "
+                    "sending too many messages in a short time.",
+                    parse_mode="HTML",
+                )
+            except Exception as error:
+                logger.error("Flood mute error: %s", error)
+            return
 
-    if len(user_message_times[chat_id][user.id]) > FLOOD_LIMIT:
-        user_message_times[chat_id][user.id].clear()
+    text = (message.text or message.caption or "").lower()
 
-        try:
-            await update.message.delete()
+    try:
+        if contains_word(text, SEVERE_WORDS):
+            await message.delete()
+            await context.bot.ban_chat_member(chat_id, user.id)
+            await context.bot.send_message(
+                chat_id,
+                f"🚫 {name} has been banned for a serious violation "
+                "of the group rules.",
+                parse_mode="HTML",
+            )
+            return
+
+        if contains_word(text, ABUSIVE_WORDS):
+            reason = "abusive language"
+        elif contains_link(message, text):
+            reason = "an unauthorized link"
+        else:
+            return
+
+        await message.delete()
+        count = min(increment_strike(chat_id, user.id, "violation"), 3)
+
+        if count == 2:
             await mute_user_temp(context, chat_id, user.id, 15)
+        elif count == 3:
+            await context.bot.ban_chat_member(chat_id, user.id)
+            reset_strike(chat_id, user.id, "violation")
 
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=(
-                    f"Hey {user.first_name}, slow down a bit! 😅\n\n"
-                    "You're sending too many messages at once. "
-                    "I've muted you for 15 minutes to keep the chat "
-                    "comfortable for everyone.\n\n"
-                    "Please avoid flooding the group. Thanks!"
-                ),
-            )
-        except Exception as error:
-            logger.error("Flood mute error: %s", error)
+        await context.bot.send_message(
+            chat_id,
+            WARNING_MESSAGES[count].format(name=name, reason=reason),
+            parse_mode="HTML",
+        )
 
-        return
+    except Exception as error:
+        logger.error("Moderation error: %s", error)
 
-    message_text = (
-        update.message.text or update.message.caption or ""
-    ).lower()
 
-    if not message_text:
-        return
-
-    has_severe_word = any(
-        re.search(rf"\b{re.escape(word)}\b", message_text)
-        for word in SEVERE_WORDS
-    )
-
-    if has_severe_word:
-        try:
-            await update.message.delete()
-
-            await context.bot.ban_chat_member(
-                chat_id=chat_id,
-                user_id=user.id,
-            )
-
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=(
-                    f"{user.first_name} has been removed from the group "
-                    "because of a serious rule violation. 🚫"
-                ),
-            )
-        except Exception as error:
-            logger.error("Severe ban error: %s", error)
-
-        return
-
-    has_abusive_word = any(
-        re.search(rf"\b{re.escape(word)}\b", message_text)
-        for word in ABUSIVE_WORDS
-    )
-
-    if has_abusive_word:
-        count = increment_strike(chat_id, user.id, "abuse")
-
-        try:
-            await update.message.delete()
-
-            if count == 1:
-                await mute_user_temp(context, chat_id, user.id, 15)
-
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        f"Hey {user.first_name}, please watch your language.\n\n"
-                        "Let's keep the group respectful and friendly "
-                        "for everyone. I've removed your message and "
-                        "muted you for 15 minutes.\n\n"
-                        "Please don't let this happen again."
-                    ),
-                )
-            else:
-                await context.bot.ban_chat_member(chat_id, user.id)
-
-                reset_strike(chat_id, user.id, "abuse")
-
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        f"{user.first_name}, I've already given you a chance, "
-                        "but the abusive language continued.\n\n"
-                        "I'm sorry, but I have to remove you from the group. "
-                        "Please respect the group rules. 🚫"
-                    ),
-                )
-
-        except Exception as error:
-            logger.error("Abuse moderation error: %s", error)
-
-        return
-
-    has_spam_link = bool(URL_PATTERN.search(message_text))
-
-    if has_spam_link:
-        count = increment_strike(chat_id, user.id, "link")
-
-        try:
-            await update.message.delete()
-
-            if count == 1:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        f"Hey {user.first_name}, please don't share links "
-                        "in the group.\n\n"
-                        "We don't allow promotional links or spam here. "
-                        "I've removed your message. Please keep this in "
-                        "mind next time. 🙂\n\n"
-                        "This is your first warning (1/3)."
-                    ),
-                )
-
-            elif count == 2:
-                await mute_user_temp(context, chat_id, user.id, 15)
-
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        f"{user.first_name}, I already asked you not to "
-                        "post links here.\n\n"
-                        "Please follow the group rules. I've muted you "
-                        "for 15 minutes.\n\n"
-                        "This is your second warning (2/3). "
-                        "If it happens again, you'll be removed from "
-                        "the group."
-                    ),
-                )
-
-            else:
-                await context.bot.ban_chat_member(chat_id, user.id)
-
-                reset_strike(chat_id, user.id, "link")
-
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        f"{user.first_name}, you've been warned twice, "
-                        "but you're still posting unauthorized links.\n\n"
-                        "I'm sorry, but I have to remove you from "
-                        "the group. Please respect the group rules. 🚫"
-                    ),
-                )
-
-        except Exception as error:
-            logger.error("Link moderation error: %s", error)
-
+# ---------------- Admin commands ----------------
 
 async def get_reply_target(update):
     if not update.message.reply_to_message:
@@ -419,9 +354,7 @@ async def cmd_kick(update, context):
         )
 
     if await is_admin(update, context, target.id):
-        return await update.message.reply_text(
-            "Cannot kick an admin."
-        )
+        return await update.message.reply_text("Cannot kick an admin.")
 
     try:
         chat_id = update.effective_chat.id
@@ -451,9 +384,7 @@ async def cmd_ban(update, context):
         )
 
     if await is_admin(update, context, target.id):
-        return await update.message.reply_text(
-            "Cannot ban an admin."
-        )
+        return await update.message.reply_text("Cannot ban an admin.")
 
     try:
         await context.bot.ban_chat_member(
@@ -511,9 +442,7 @@ async def cmd_mute(update, context):
         )
 
     if await is_admin(update, context, target.id):
-        return await update.message.reply_text(
-            "Cannot mute an admin."
-        )
+        return await update.message.reply_text("Cannot mute an admin.")
 
     minutes = 15
 
@@ -561,9 +490,7 @@ async def cmd_unmute(update, context):
         )
 
     if await is_admin(update, context, target.id):
-        return await update.message.reply_text(
-            "Cannot unmute an admin."
-        )
+        return await update.message.reply_text("Cannot unmute an admin.")
 
     try:
         await context.bot.restrict_chat_member(
@@ -604,10 +531,7 @@ async def cmd_resetwarns(update, context):
             "Reply to a user's message with /resetwarns."
         )
 
-    reset_all_strikes(
-        update.effective_chat.id,
-        target.id,
-    )
+    reset_all_strikes(update.effective_chat.id, target.id)
 
     await update.message.reply_text(
         f"✅ All strikes and warnings cleared for {target.first_name}."
@@ -714,8 +638,7 @@ async def cmd_help(update, context):
         "• Keep your language respectful.\n"
         "• Don't flood the group with messages.\n\n"
         "<b>Moderation:</b>\n"
-        "• Links: Warning → 15-min Mute → Ban\n"
-        "• Abusive Language: 15-min Mute → Ban\n"
+        "• Links / Abusive Language: Warning → 15-min Mute → Ban\n"
         "• Serious violations: Immediate Ban\n"
         "• Flooding: 15-min Mute\n\n"
         "<b>Admin Commands (Reply to a message):</b>\n"
@@ -727,11 +650,10 @@ async def cmd_help(update, context):
         "• /help"
     )
 
-    await update.message.reply_text(
-        help_text,
-        parse_mode="HTML",
-    )
+    await update.message.reply_text(help_text, parse_mode="HTML")
 
+
+# ---------------- Main ----------------
 
 def main():
     if not TOKEN:
@@ -764,7 +686,7 @@ def main():
             CommandHandler(
                 command,
                 callback,
-                filters=group_filter,
+                filters=group_filter & filters.UpdateType.MESSAGE,
             )
         )
 
@@ -775,13 +697,13 @@ def main():
         )
     )
 
+    # group=1: commands wale messages bhi moderation se guzrenge
     app.add_handler(
         MessageHandler(
-            group_filter
-            & ~filters.COMMAND
-            & ~filters.StatusUpdate.ALL,
+            group_filter & ~filters.StatusUpdate.ALL,
             auto_moderate,
-        )
+        ),
+        group=1,
     )
 
     logger.info("Telegram Moderation Bot is starting...")
