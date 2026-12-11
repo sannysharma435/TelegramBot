@@ -703,7 +703,7 @@ async def chat_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     called = (
         (replied and replied.from_user and replied.from_user.id == bot.id)
         or f"@{bot.username}".lower() in text.lower()
-        or re.match(rf"(?i){re.escape(bot.first_name)}\b", text)
+        or re.search(rf"(?i)(?<!\w){re.escape(bot.first_name)}(?!\w)", text)
     )
     if not called:
         return
@@ -1210,6 +1210,10 @@ def main():
 
     init_database()
     start_health_server()
+    logger.info(
+        "AI chat and abuse check: %s",
+        "ON" if GROQ_API_KEY else "OFF (GROQ_API_KEY missing)",
+    )
 
     app = Application.builder().token(TOKEN).build()
 
