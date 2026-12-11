@@ -95,6 +95,25 @@ AI_PROMPT = (
 
 ai_cache = {}
 
+# ---- Members se baat-cheet ----
+CHAT_MODEL = os.getenv("CHAT_MODEL", "openai/gpt-oss-120b")
+
+CHAT_PROMPT = (
+    "You are {bot_name}, a friendly AI assistant bot in a Telegram group. "
+    "Talk like a relaxed, helpful group member. Reply in the user's "
+    "language (Hinglish if they write Hinglish), usually in 1-3 short "
+    "sentences, longer only for study or coding questions. Plain text, "
+    "no markdown. If asked, say honestly that you are an AI bot; never "
+    "claim to be human. No abuse, adult talk, hate or links, and do not "
+    "help with anything harmful. You cannot ban, mute or change settings "
+    "from chat. If someone talks about hurting themselves, respond with "
+    "care, ask them to talk to someone they trust, and share the "
+    "Tele-MANAS helpline 14416 (India)."
+)
+
+chat_history = defaultdict(lambda: deque(maxlen=8))
+last_chat_time = {}
+
 # Telegram bot 20 MB tak ki file hi download kar sakta hai
 MAX_AV_BYTES = 20 * 1024 * 1024
 MAX_FRAMES = 8
@@ -668,6 +687,74 @@ async def welcome_new_member(
         )
 
 
+# ---------------- Chat ----------------
+
+async def chat_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message  # edited message par jawab nahi
+    if not GROQ_API_KEY or not message or not message.text:
+        return
+
+    text = message.text.strip()
+    if text.startswith("/"):
+        return
+
+    bot = context.bot
+    replied = message.reply_to_message
+    called = (
+        (replied and replied.from_user and replied.from_user.id == bot.id)
+        or f"@{bot.username}".lower() in text.lower()
+        or re.match(rf"(?i){re.escape(bot.first_name)}\b", text)
+    )
+    if not called:
+        return
+
+    key = (message.chat_id, update.effective_user.id)
+    if time.time() - last_chat_time.get(key, 0) < 5:
+        return
+    last_chat_time[key] = time.time()
+
+    history = chat_history[message.chat_id]
+    question = {
+        "role": "user",
+        "content": f"{update.effective_user.first_name}: {text[:1500]}",
+    }
+
+    try:
+        await bot.send_chat_action(message.chat_id, "typing")
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                json={
+                    "model": CHAT_MODEL,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": CHAT_PROMPT.format(
+                                bot_name=bot.first_name
+                            ),
+                        },
+                        *history,
+                        question,
+                    ],
+                    "reasoning_effort": "low",
+                    "max_completion_tokens": 1200,
+                },
+            )
+        response.raise_for_status()
+        answer = response.json()["choices"][0]["message"]["content"] or ""
+        # AI se link ya kisi ko tag na ho
+        answer = URL_PATTERN.sub("", answer).replace("@", "").strip()[:3500]
+        if not answer:
+            return
+
+        await message.reply_text(answer)
+        history.append(question)
+        history.append({"role": "assistant", "content": answer})
+    except Exception as error:
+        logger.warning("Chat reply failed: %s", error)
+
+
 # ---------------- Auto moderation ----------------
 
 async def auto_moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -682,6 +769,7 @@ async def auto_moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if await is_admin(update, context, user.id):
+        await chat_reply(update, context)
         return
 
     chat_id = update.effective_chat.id
@@ -745,6 +833,7 @@ async def auto_moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             reason = await check_document(message) or media_reason
             if not reason:
+                await chat_reply(update, context)  # saaf message
                 return
 
         await message.delete()
