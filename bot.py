@@ -5,6 +5,7 @@ import base64
 import asyncio
 import time
 import html
+import ssl
 import sqlite3
 import logging
 import tempfile
@@ -13,11 +14,12 @@ import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from collections import defaultdict, deque
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs, unquote
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import imageio_ffmpeg
+import pg8000.dbapi
 from PIL import Image
 from pypdf import PdfReader
 from telegram import Update, ChatPermissions
@@ -95,6 +97,15 @@ AI_PROMPT = (
 
 ai_cache = {}
 
+# Sirf tab kaam aati hai jab AI band ho ya limit khatam ho
+BACKUP_WORDS = [
+    "bsdk", "bkl", "behenchod", "behnchod", "bhenchod", "benchod",
+    "madarchod", "maderchod", "bhosdike", "bhosdi", "chutiya", "chutiye",
+    "gandu", "gaandu", "lund", "loda", "lauda", "lawde", "randi",
+    "fuck", "fucker", "fucking", "motherfucker",
+    "बहनचोद", "भेनचोद", "मादरचोद", "भोसड़ीके", "चूतिया", "गांडू", "लंड",
+]
+
 # ---- Members se baat-cheet ----
 CHAT_MODEL = os.getenv("CHAT_MODEL", "openai/gpt-oss-120b")
 
@@ -159,80 +170,108 @@ logger = logging.getLogger(__name__)
 
 # ---------------- Database ----------------
 
+# DATABASE_URL mile to Postgres (data bacha rehta hai), warna SQLite file
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
+
 def get_db_connection():
-    connection = sqlite3.connect(DB_PATH, timeout=15)
-    connection.execute("PRAGMA busy_timeout = 15000")
-    return connection
+    if not DATABASE_URL:
+        return sqlite3.connect(DB_PATH, timeout=15)
+
+    url = urlparse(DATABASE_URL)
+    options = {}
+    if parse_qs(url.query).get("sslmode", [""])[0] == "require":
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        options["ssl_context"] = context
+
+    return pg8000.dbapi.connect(
+        user=unquote(url.username or ""),
+        password=unquote(url.password or ""),
+        host=url.hostname,
+        port=url.port or 5432,
+        database=url.path.lstrip("/"),
+        timeout=15,
+        **options,
+    )
+
+
+def run_query(sql, params=(), fetch=False):
+    if DATABASE_URL:
+        sql = sql.replace("?", "%s")
+
+    connection = get_db_connection()
+    try:
+        cursor = connection.cursor()
+        cursor.execute(sql, params)
+        row = cursor.fetchone() if fetch else None
+        connection.commit()
+        return row
+    finally:
+        connection.close()
 
 
 def init_database():
-    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    if not DATABASE_URL:
+        Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
 
-    with get_db_connection() as connection:
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS user_strikes (
-                chat_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                offense_type TEXT NOT NULL,
-                strike_count INTEGER NOT NULL DEFAULT 0,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (chat_id, user_id, offense_type)
-            )
-        """)
+    run_query("""
+        CREATE TABLE IF NOT EXISTS user_strikes (
+            chat_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            offense_type TEXT NOT NULL,
+            strike_count INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (chat_id, user_id, offense_type)
+        )
+    """)
 
-    logger.info("SQLite database initialized successfully")
+    logger.info(
+        "Database ready: %s",
+        "Postgres" if DATABASE_URL else "SQLite (redeploy par reset hoga)",
+    )
 
 
 def increment_strike(chat_id, user_id, offense_type):
-    now = datetime.now(timezone.utc).isoformat()
-
-    with get_db_connection() as connection:
-        connection.execute("""
-            INSERT INTO user_strikes (
-                chat_id, user_id, offense_type, strike_count, updated_at
-            )
-            VALUES (?, ?, ?, 1, ?)
-            ON CONFLICT(chat_id, user_id, offense_type)
-            DO UPDATE SET
-                strike_count = strike_count + 1,
-                updated_at = excluded.updated_at
-        """, (chat_id, user_id, offense_type, now))
-
-        row = connection.execute("""
-            SELECT strike_count
-            FROM user_strikes
-            WHERE chat_id = ? AND user_id = ? AND offense_type = ?
-        """, (chat_id, user_id, offense_type)).fetchone()
-
-        return row[0]
+    row = run_query("""
+        INSERT INTO user_strikes (
+            chat_id, user_id, offense_type, strike_count, updated_at
+        )
+        VALUES (?, ?, ?, 1, ?)
+        ON CONFLICT (chat_id, user_id, offense_type)
+        DO UPDATE SET
+            strike_count = user_strikes.strike_count + 1,
+            updated_at = excluded.updated_at
+        RETURNING strike_count
+    """, (
+        chat_id,
+        user_id,
+        offense_type,
+        datetime.now(timezone.utc).isoformat(),
+    ), fetch=True)
+    return row[0]
 
 
 def reset_strike(chat_id, user_id, offense_type):
-    with get_db_connection() as connection:
-        connection.execute("""
-            UPDATE user_strikes
-            SET strike_count = 0, updated_at = ?
-            WHERE chat_id = ? AND user_id = ? AND offense_type = ?
-        """, (
-            datetime.now(timezone.utc).isoformat(),
-            chat_id,
-            user_id,
-            offense_type,
-        ))
+    run_query("""
+        UPDATE user_strikes
+        SET strike_count = 0, updated_at = ?
+        WHERE chat_id = ? AND user_id = ? AND offense_type = ?
+    """, (
+        datetime.now(timezone.utc).isoformat(),
+        chat_id,
+        user_id,
+        offense_type,
+    ))
 
 
 def reset_all_strikes(chat_id, user_id):
-    with get_db_connection() as connection:
-        connection.execute("""
-            UPDATE user_strikes
-            SET strike_count = 0, updated_at = ?
-            WHERE chat_id = ? AND user_id = ?
-        """, (
-            datetime.now(timezone.utc).isoformat(),
-            chat_id,
-            user_id,
-        ))
+    run_query("""
+        UPDATE user_strikes
+        SET strike_count = 0, updated_at = ?
+        WHERE chat_id = ? AND user_id = ?
+    """, (datetime.now(timezone.utc).isoformat(), chat_id, user_id))
 
 
 # ---------------- Helpers ----------------
@@ -438,7 +477,7 @@ async def ask_ai(text):
         answer = response.json()["choices"][0]["message"]["content"] or ""
     except Exception as error:
         logger.warning("AI text check failed: %s", error)
-        return False
+        return contains_word(text.lower(), BACKUP_WORDS)
 
     result = answer.strip().upper().startswith("ABUSE")
     if len(ai_cache) >= 1000:
@@ -449,8 +488,10 @@ async def ask_ai(text):
 
 async def is_abusive(text):
     text = text.strip()
-    if not GROQ_API_KEY or not any(c.isalpha() for c in text):
+    if not any(c.isalpha() for c in text):
         return False
+    if not GROQ_API_KEY:
+        return contains_word(text.lower(), BACKUP_WORDS)
 
     # Lamba text tukdon mein (zyada se zyada 4)
     for start in range(0, min(len(text), 6000), 1500):
@@ -755,6 +796,43 @@ async def chat_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.warning("Chat reply failed: %s", error)
 
 
+# ---------------- Admin report ----------------
+
+# Ban ki report is Telegram ID par private message mein jayegi
+ADMIN_REPORT_ID = os.getenv("ADMIN_REPORT_ID", "").strip()
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+async def report_ban(update, context, reason):
+    if not ADMIN_REPORT_ID:
+        return
+
+    chat = update.effective_chat
+    user = update.effective_user
+    message = update.effective_message
+    text = (message.text or message.caption or "")[:200]
+
+    try:
+        await context.bot.send_message(
+            int(ADMIN_REPORT_ID),
+            "🚫 Ban report\n"
+            f"Group: {chat.title}\n"
+            f"Member: {user.full_name} (ID {user.id})\n"
+            f"Reason: {reason}\n"
+            f"Time: {datetime.now(IST):%d-%m-%Y %I:%M %p}\n"
+            f"Message: {text or '(media/file)'}\n\n"
+            f"Galat ban ho to group mein likho: /unban {user.id}",
+        )
+    except Exception as error:
+        logger.warning("Admin report failed: %s", error)
+
+
+async def cmd_myid(update, context):
+    await update.message.reply_text(
+        f"Tumhara Telegram ID: {update.effective_user.id}"
+    )
+
+
 # ---------------- Auto moderation ----------------
 
 async def auto_moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -819,17 +897,19 @@ async def auto_moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "of the group rules.",
                 parse_mode="HTML",
             )
+            await report_ban(update, context, "serious violation")
             return
 
         emoji = message.sticker.emoji if message.sticker else ""
         typed = text + (emoji or "")
 
-        if await is_abusive(text):
-            reason = "abusive language"
-        elif any(e in typed for e in BAD_EMOJIS):
+        # Free wale checks pehle, taaki AI token bache
+        if any(e in typed for e in BAD_EMOJIS):
             reason = "an offensive emoji"
         elif contains_bad_link(message, text):
             reason = "an unauthorized link"
+        elif await is_abusive(text):
+            reason = "abusive language"
         else:
             reason = await check_document(message) or media_reason
             if not reason:
@@ -850,6 +930,8 @@ async def auto_moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
             WARNING_MESSAGES[count].format(name=name, reason=reason),
             parse_mode="HTML",
         )
+        if count == 3:
+            await report_ban(update, context, f"3rd violation: {reason}")
 
     except Exception as error:
         logger.error("Moderation error: %s", error)
@@ -932,21 +1014,23 @@ async def cmd_unban(update, context):
 
     target = await get_reply_target(update)
 
-    if not target:
+    if context.args and context.args[0].isdigit():
+        user_id, label = int(context.args[0]), f"User {context.args[0]}"
+    elif target:
+        user_id, label = target.id, target.first_name
+    else:
         return await update.message.reply_text(
-            "Reply to a banned user's message with /unban."
+            "Reply to a user's message with /unban, or use /unban <user ID>."
         )
 
     try:
         await context.bot.unban_chat_member(
             update.effective_chat.id,
-            target.id,
+            user_id,
             only_if_banned=True,
         )
-
-        await update.message.reply_text(
-            f"✅ {target.first_name} has been unbanned."
-        )
+        reset_all_strikes(update.effective_chat.id, user_id)
+        await update.message.reply_text(f"✅ {label} has been unbanned.")
     except Exception as error:
         logger.error("Unban error: %s", error)
         await update.message.reply_text("Unable to unban this user.")
@@ -1241,6 +1325,12 @@ def main():
                 filters=group_filter & filters.UpdateType.MESSAGE,
             )
         )
+
+    app.add_handler(
+        CommandHandler(
+            ["start", "myid"], cmd_myid, filters=filters.ChatType.PRIVATE
+        )
+    )
 
     app.add_handler(
         MessageHandler(
